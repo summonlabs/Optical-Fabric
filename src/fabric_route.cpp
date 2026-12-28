@@ -51,7 +51,7 @@ namespace {
     case EvidenceState::Known: return RefusalCode::None;
     case EvidenceState::Incomplete: return RefusalCode::MissingEvidence;
     case EvidenceState::Stale: return RefusalCode::StaleEvidence;
-    case EvidenceState::Unknown: return RefusalCode::UnsupportedEvidenceKind;
+    case EvidenceState::Unknown: return RefusalCode::MissingEvidence;
     case EvidenceState::Unsupported: return RefusalCode::UnsupportedEvidenceKind;
     case EvidenceState::Conflicting: return RefusalCode::ConflictingEvidence;
     case EvidenceState::Invalid: return RefusalCode::InvalidEvidence;
@@ -134,9 +134,16 @@ EvidenceEvaluation OpticalFabric::Impl::evaluate_requirement_locked(
   // Group observations by producer and keep the newest attestation from each,
   // so that a re-attestation replaces an older one instead of colliding with it.
   std::map<SourceId, const EvidenceRecord*> newest;
+  // An advisory observation never blocks what a binding one supports, so it
+  // counts only where no binding one exists.
+  const bool binding = std::any_of(evidence.begin(), evidence.end(), [&](const auto& entry) {
+    return entry.second.subject == requirement.subject && entry.second.kind == requirement.kind &&
+           !entry.second.advisory;
+  });
   for (const auto& [id, record] : evidence) {
     (void)id;
-    if (!(record.subject == requirement.subject) || record.kind != requirement.kind) {
+    if (!(record.subject == requirement.subject) || record.kind != requirement.kind ||
+        (binding && record.advisory)) {
       continue;
     }
     const auto found = newest.find(record.provenance.source_id);
@@ -372,7 +379,7 @@ OpticalFabric::Impl::Conflict OpticalFabric::Impl::check_claims_locked(
         if (claim.connectivity == self) {
           continue;
         }
-        if (exclusive || claim.channel == channel) {
+        if (exclusive || channels_overlap(claim.channel, channel)) {
           conflict.conflicting = true;
           conflict.other_object = claim.connectivity;
           conflict.resource = resource;
@@ -393,15 +400,17 @@ OpticalFabric::Impl::Conflict OpticalFabric::Impl::check_claims_locked(
           continue;
         }
         ChannelId other_channel{};
-        bool known = false;
         const auto object = objects.find(reservation->second.view.connectivity);
         if (object != objects.end()) {
           other_channel = object->second.path.channel;
-          known = true;
         }
-        // An unknown channel on a channelized resource is treated as
-        // incompatible: the runtime does not assume two claims can coexist.
-        if (exclusive || !known || other_channel == channel) {
+        // A lease that ran out holds nothing, except for an activation that began
+        // in time and waits for its commit.
+        if (!reservation->second.view.live_at(tick) &&
+            (object == objects.end() || object->second.state != ConnectivityState::Activating)) {
+          continue;
+        }
+        if (exclusive || channels_overlap(other_channel, channel)) {
           conflict.conflicting = true;
           conflict.other_reservation = id;
           conflict.resource = resource;

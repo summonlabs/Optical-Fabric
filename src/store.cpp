@@ -1,6 +1,7 @@
 // Optical Fabric 1.0.0 - Summon Software Labs
 #include "store.hpp"
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstring>
@@ -22,11 +23,6 @@
 
 namespace optical_fabric {
 
-namespace {
-
-void write_u16(std::string& out, std::uint16_t value);
-
-}  // namespace
 
 /// The record checksum covers the frame header and the payload as one stream,
 /// so the writer and the reader cannot disagree about the algorithm.
@@ -85,14 +81,6 @@ void write_u64(std::string& out, std::uint64_t value) {
   std::uint32_t value = 0;
   for (int index = 0; index < 4; ++index) {
     value |= static_cast<std::uint32_t>(static_cast<unsigned char>(data[index])) << (8 * index);
-  }
-  return value;
-}
-
-[[nodiscard]] std::uint64_t read_u64(const char* data) {
-  std::uint64_t value = 0;
-  for (int index = 0; index < 8; ++index) {
-    value |= static_cast<std::uint64_t>(static_cast<unsigned char>(data[index])) << (8 * index);
   }
   return value;
 }
@@ -166,6 +154,9 @@ Status acquire_lock(Store::Impl& impl) {
   HANDLE handle = CreateFileW(wide.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_ALWAYS,
                               FILE_ATTRIBUTE_NORMAL, nullptr);
   if (handle == INVALID_HANDLE_VALUE) {
+    if (GetLastError() != ERROR_SHARING_VIOLATION) {
+      return Status::failure(ErrorCode::StoreIo, "cannot create the store lock file");
+    }
     return Status::failure(ErrorCode::StoreLocked,
                            "another process holds the writer lock for this store");
   }
@@ -361,14 +352,42 @@ void close_file(Store::Impl& impl) {
 #endif
 }
 
-[[nodiscard]] bool looks_like_record_magic(const std::string& bytes, std::size_t offset) {
-  if (offset + 4 > bytes.size()) {
+/// A file that was created or renamed is durable once its directory is.
+[[nodiscard]] bool sync_directory(const std::filesystem::path& file) {
+#if defined(_WIN32)
+  (void)file;
+  return true;
+#else
+  const std::filesystem::path parent = file.parent_path();
+  const int handle = ::open(parent.empty() ? "." : parent.c_str(), O_RDONLY);
+  if (handle < 0) {
     return false;
   }
-  return read_u32(bytes.data() + offset) == kRecordMagic;
+  const bool synced = ::fsync(handle) == 0;
+  return ::close(handle) == 0 && synced;
+#endif
 }
 
 }  // namespace
+
+bool contains_record(const std::string& bytes, std::size_t from, const Limits& limits) {
+  for (std::size_t at = from; at + kRecordHeaderBytes <= bytes.size(); ++at) {
+    const char* header = bytes.data() + at;
+    if (read_u32(header) != kRecordMagic) {
+      continue;
+    }
+    const std::uint32_t length = read_u32(header + 8);
+    if (length > limits.max_record_payload_bytes ||
+        length > bytes.size() - at - kRecordHeaderBytes) {
+      continue;
+    }
+    if (frame_crc(read_u16(header + 4), length, bytes.substr(at + kRecordHeaderBytes, length)) ==
+        read_u32(header + 12)) {
+      return true;
+    }
+  }
+  return false;
+}
 
 Store::Store(std::filesystem::path path, SalvagePolicy salvage, bool durable_writes, bool exclusive_lock,
              Limits limits)
@@ -551,16 +570,6 @@ Status Store::open(RecoveryReport& report) {
       // Distinguish a torn tail from mid-file corruption: if a further record
       // frame begins exactly where this one should have ended, the file
       // contains good data after the damage and must not be silently truncated.
-      const std::uint64_t next_offset = offset + kRecordHeaderBytes + payload_length;
-      if (next_offset < size.value) {
-        std::string probe;
-        const std::uint64_t probe_length = size.value - next_offset < 4 ? size.value - next_offset : 4;
-        if (read_range(*impl_, next_offset, static_cast<std::size_t>(probe_length), probe).ok() &&
-            looks_like_record_magic(probe, 0)) {
-          return fail(ErrorCode::StoreCorrupt,
-                      "a record checksum does not match and valid records follow it");
-        }
-      }
       tail_problem = true;
       tail_detail = "the last record does not match its checksum";
       break;
@@ -572,6 +581,17 @@ Status Store::open(RecoveryReport& report) {
 
   report.records_read = records_.size();
   if (tail_problem) {
+    // Only a run of bytes without any intact record is a torn tail. A damaged
+    // length or magic in the middle would otherwise cut every commit behind it.
+    std::string rest;
+    const Status rest_read =
+        read_range(*impl_, last_good, static_cast<std::size_t>(size.value - last_good), rest);
+    if (!rest_read.ok()) {
+      return fail(rest_read.code, rest_read.message);
+    }
+    if (contains_record(rest, 1, limits_)) {
+      return fail(ErrorCode::StoreCorrupt, tail_detail + " and valid records follow it");
+    }
     if (impl_->salvage == SalvagePolicy::Reject) {
       return fail(ErrorCode::StoreCorrupt, tail_detail + " (salvage policy is reject)");
     }
@@ -604,37 +624,47 @@ Status Store::open(RecoveryReport& report) {
 }
 
 Status Store::append(RecordKind kind, const std::string& payload) {
-  if (memory_only_ || !open_) {
+  if (memory_only_) {
     return Status{};
+  }
+  if (!open_) {
+    return Status::failure(ErrorCode::Closed, "the store is closed");
   }
   if (payload.size() > limits_.max_record_payload_bytes) {
     return Status::failure(ErrorCode::CapacityExceeded, "a record exceeds the configured payload bound");
   }
   const std::string frame = build_record(kind, payload);
-  const Status written = write_all(*impl_, frame);
+  Status written = write_all(*impl_, frame);
+  if (written.ok() && durable_writes_) {
+    written = sync_file(*impl_);
+  }
   if (!written.ok()) {
+    // The caller refuses the operation, so a restart must not bring it back.
+    (void)truncate_to(*impl_, valid_bytes_ + appended_bytes_);
     return written;
   }
   appended_bytes_ += frame.size();
   appended_records_ += 1;
-  if (durable_writes_) {
-    return sync_file(*impl_);
-  }
   return Status{};
 }
 
-Status Store::rewrite(RecordKind kind, const std::string& payload) {
-  if (memory_only_ || !open_) {
+Status Store::rewrite(const std::vector<StoreRecord>& records) {
+  if (memory_only_) {
     return Status{};
   }
-  if (payload.size() > limits_.max_record_payload_bytes) {
-    return Status::failure(ErrorCode::CapacityExceeded, "a checkpoint exceeds the configured payload bound");
+  if (!open_) {
+    return Status::failure(ErrorCode::Closed, "the store is closed");
   }
   std::filesystem::path temporary = impl_->path;
   temporary += ".compact";
-  const std::string frame = build_record(kind, payload);
   std::string contents = build_header(1);
-  contents.append(frame);
+  for (const StoreRecord& record : records) {
+    if (record.payload.size() > limits_.max_record_payload_bytes) {
+      return Status::failure(ErrorCode::CapacityExceeded,
+                             "a checkpoint record exceeds the configured payload bound");
+    }
+    contents.append(build_record(record.kind, record.payload));
+  }
 
   std::error_code error;
   std::filesystem::remove(temporary, error);
@@ -647,14 +677,19 @@ Status Store::rewrite(RecordKind kind, const std::string& payload) {
     if (handle == INVALID_HANDLE_VALUE) {
       return Status::failure(ErrorCode::StoreIo, "cannot create the compaction file");
     }
-    DWORD written = 0;
-    const BOOL ok = WriteFile(handle, contents.data(), static_cast<DWORD>(contents.size()), &written,
-                              nullptr);
-    if (ok && written == contents.size()) {
-      FlushFileBuffers(handle);
+    std::size_t total = 0;
+    bool ok = true;
+    while (ok && total < contents.size()) {
+      DWORD written = 0;
+      const DWORD want =
+          static_cast<DWORD>((std::min)(contents.size() - total, std::size_t{1} << 30));
+      ok = WriteFile(handle, contents.data() + total, want, &written, nullptr) != 0 && written > 0;
+      total += written;
     }
+    // The rename replaces the only other copy, so these bytes have to be safe.
+    ok = ok && FlushFileBuffers(handle) != 0;
     CloseHandle(handle);
-    if (!ok || written != contents.size()) {
+    if (!ok) {
       return Status::failure(ErrorCode::StoreIo, "cannot write the compaction file");
     }
 #else
@@ -672,8 +707,10 @@ Status Store::rewrite(RecordKind kind, const std::string& payload) {
       }
       total += static_cast<std::size_t>(chunk);
     }
-    ::fsync(handle);
-    ::close(handle);
+    const bool synced = ::fsync(handle) == 0;
+    if (::close(handle) != 0 || !synced) {
+      return Status::failure(ErrorCode::StoreIo, "cannot flush the compaction file");
+    }
 #endif
   }
 
@@ -728,12 +765,11 @@ Status Store::rewrite(RecordKind kind, const std::string& payload) {
     return positioned;
   }
   records_.clear();
-  records_.push_back(StoreRecord{kind, payload});
   valid_bytes_ = contents.size();
   appended_bytes_ = 0;
   appended_records_ = 0;
-  if (durable_writes_) {
-    return sync_file(*impl_);
+  if (durable_writes_ && !sync_directory(impl_->path)) {
+    return Status::failure(ErrorCode::StoreIo, "cannot flush the store directory");
   }
   return Status{};
 }

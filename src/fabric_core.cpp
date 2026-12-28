@@ -22,6 +22,10 @@ constexpr std::string_view kAttemptItem = "attempt";
 constexpr std::string_view kFenceItem = "fence";
 constexpr std::string_view kResetItem = "reset";
 
+/// A checkpoint record holds about this much; what does not fit goes into the
+/// next one.
+constexpr std::size_t kCheckpointRecordBytes = std::size_t{1} << 20;
+
 [[nodiscard]] std::string encode_runtime_item(const detail::RuntimeState& state) {
   detail::TextWriter writer;
   detail::encode_runtime(writer, state);
@@ -170,6 +174,9 @@ Status OpticalFabric::Impl::open_and_recover() {
   }
   const Status checkpointed = write_checkpoint();
   if (!checkpointed.ok()) {
+    recovery.status = RecoveryStatus::Rejected;
+    recovery.detail = checkpointed.message;
+    store.close();
     return checkpointed;
   }
   return Status{};
@@ -195,7 +202,8 @@ Status OpticalFabric::Impl::replay() {
 }
 
 Status OpticalFabric::Impl::mark_recovery_conservative() {
-  detail::CommitBundle bundle;
+  // The repairs are made in memory. The checkpoint that follows installs all of
+  // them at once; a process that ends before it repeats them.
   const bool recovered = recovery.previous_boot_sequence != 0;
 
   // 1. Every grant from a previous incarnation is fenced explicitly, and the
@@ -230,72 +238,35 @@ Status OpticalFabric::Impl::mark_recovery_conservative() {
     while (fences.size() > limits.max_fence_reasons_history) {
       fences.erase(fences.begin());
     }
-    detail::TextWriter writer;
-    detail::encode_grant(writer, grant);
-    bundle.add(std::string(kGrantItem), writer.take());
-    bundle.add(std::string(kFenceItem), encode_fence_item(grant.fence));
   }
 
   // 2. Objects that a previous incarnation left mid-flight are resolved
   //    conservatively: an uncommitted activation becomes FAILED, a withdrawal
   //    is completed, and live authority is unconfirmed until revalidated.
   for (auto& [id, record] : objects) {
-    bool changed = false;
+    (void)id;
     if (record.state == ConnectivityState::Activating) {
-      const ConnectivityState previous = record.state;
-      record.state = ConnectivityState::Failed;
-      record.generation = record.generation.next();
-      // The pending activation died with the previous incarnation; leaving the
-      // digest behind would let a stale commit message match it.
-      record.activation_digest = Digest128{};
       record.last_refusal = RefusalCode::MissingEvidence;
       record.last_refusal_detail = "activation did not commit before the process ended";
-      TransitionRecord transition;
-      transition.from = previous;
-      transition.to = record.state;
-      transition.outcome = OutcomeCode::Applied;
-      transition.refusal = RefusalCode::MissingEvidence;
-      transition.generation = record.generation;
-      transition.epoch = epoch;
-      transition.tick = tick;
-      transition.detail = record.last_refusal_detail;
-      record.history.push_back(transition);
-      transitions_total += 1;
+      push_transition_locked(record, ConnectivityState::Failed, OutcomeCode::Applied,
+                             RefusalCode::MissingEvidence, AttemptId{}, record.last_refusal_detail);
+      record.state = ConnectivityState::Failed;
+      record.generation = record.generation.next();
+      record.activation_digest = Digest128{};
       recovery.incomplete_activations += 1;
-      changed = true;
     } else if (record.state == ConnectivityState::Withdrawing) {
-      const ConnectivityState previous = record.state;
+      push_transition_locked(record, ConnectivityState::Retired, OutcomeCode::Applied, RefusalCode::None,
+                             AttemptId{}, "withdrawal resumed by recovery");
       record.state = ConnectivityState::Retired;
       record.generation = record.generation.next();
       record.retired_tick = tick;
-      TransitionRecord transition;
-      transition.from = previous;
-      transition.to = record.state;
-      transition.outcome = OutcomeCode::Applied;
-      transition.generation = record.generation;
-      transition.epoch = epoch;
-      transition.tick = tick;
-      transition.detail = "withdrawal resumed by recovery";
-      record.history.push_back(transition);
-      transitions_total += 1;
       recovery.resumed_withdrawals += 1;
-      changed = true;
     } else if (is_committed_state(record.state) && record.authority_confirmed) {
       record.authority_confirmed = false;
       record.generation = record.generation.next();
       recovery.authority_unconfirmed += 1;
-      changed = true;
-    }
-    if (changed) {
-      detail::TextWriter writer;
-      detail::encode_connectivity(writer, record);
-      bundle.add(std::string(kConnectivityItem), writer.take());
     }
   }
-
-  // 3. Every observation ingested by a previous incarnation stays in the store
-  //    but is no longer fresh: the policy reports it as STALE until a current
-  //    producer re-attests it.
   for (const auto& [id, record] : evidence) {
     if (record.provenance.ingested_incarnation.boot_sequence != incarnation.boot_sequence) {
       recovery.evidence_marked_stale += 1;
@@ -318,13 +289,6 @@ Status OpticalFabric::Impl::mark_recovery_conservative() {
   }
   rebuild_indices();
 
-  bundle.add(std::string(kRuntimeItem), encode_runtime_item(runtime_state()));
-  if (bundle.size() > 0) {
-    const Status committed = commit(bundle, RecordKind::RuntimeState);
-    if (!committed.ok()) {
-      return committed;
-    }
-  }
   return Status{};
 }
 
@@ -363,11 +327,16 @@ Status OpticalFabric::Impl::commit(detail::CommitBundle& bundle, RecordKind kind
                                persistence_failure_detail);
   }
   const std::string payload = bundle.encode(kind);
+  // Nothing is written or changed yet, so a commit that cannot be made refuses
+  // its own request and no other.
+  if (payload.size() > limits.max_record_payload_bytes) {
+    return Status::failure(ErrorCode::CapacityExceeded,
+                           "the commit exceeds the configured record bound");
+  }
   const Result<detail::DecodedCommit> decoded = detail::CommitBundle::decode(payload, limits);
   if (!decoded.ok()) {
-    persistence_failed = true;
-    persistence_failure_detail = "the runtime produced an undecodable commit: " + decoded.status.message;
-    return Status::failure(ErrorCode::Internal, persistence_failure_detail);
+    return Status::failure(ErrorCode::Internal,
+                           "the commit could not be read back: " + decoded.status.message);
   }
   const Status written = store.append(kind, payload);
   if (!written.ok()) {
@@ -385,9 +354,13 @@ Status OpticalFabric::Impl::commit(detail::CommitBundle& bundle, RecordKind kind
     return applied;
   }
   if (should_compact()) {
+    // The commit is durable and applied. When the compaction fails, the journal
+    // goes on and the next commit tries again.
     const Status compacted = write_checkpoint();
     if (!compacted.ok()) {
-      return compacted;
+      note_diagnostic(Diagnostic{DiagnosticKind::CapacityPressure, RefusalCode::PersistenceFailure,
+                                 ResourceRef{}, ConnectivityId{}, ReservationId{}, GrantId{}, tick, epoch,
+                                 generation, generation, "compaction failed: " + compacted.message});
     }
   }
   return Status{};
@@ -401,48 +374,64 @@ bool OpticalFabric::Impl::should_compact() const {
 /// Compaction is driven by growth since the last checkpoint, so a checkpoint
 /// that is itself larger than the threshold does not cause a rewrite per commit.
 Status OpticalFabric::Impl::write_checkpoint() {
+  // The first record resets the state, the others add to it. They become visible
+  // together, with the rename of the rewritten store.
+  const std::size_t record_bytes = std::min(limits.max_record_payload_bytes, kCheckpointRecordBytes);
+  std::vector<detail::StoreRecord> records;
   detail::CommitBundle bundle;
+  std::size_t bundled_bytes = 0;
+  const auto finish_record = [&]() {
+    const RecordKind kind = records.empty() ? RecordKind::Checkpoint : RecordKind::RuntimeState;
+    records.push_back(detail::StoreRecord{kind, bundle.encode(kind)});
+    bundle = detail::CommitBundle{};
+    bundled_bytes = 0;
+  };
+  const auto add = [&](std::string_view type, std::string payload) {
+    // Every line of an item gets a prefix in its record.
+    const std::size_t bytes =
+        payload.size() + 24u * static_cast<std::size_t>(std::count(payload.begin(), payload.end(), '\n')) +
+        128u;
+    if (bundled_bytes > 0 && bundled_bytes + bytes > record_bytes) {
+      finish_record();
+    }
+    bundled_bytes += bytes;
+    bundle.add(std::string(type), std::move(payload));
+  };
   bundle.add(std::string(kResetItem), std::string());
-  bundle.add(std::string(kRuntimeItem), encode_runtime_item(runtime_state()));
+  add(kRuntimeItem, encode_runtime_item(runtime_state()));
   for (const auto& [id, state] : resources) {
-    bundle.add(std::string(kResourceItem), encode_resource_item(state));
+    add(kResourceItem, encode_resource_item(state));
     (void)id;
   }
   for (const auto& [id, record] : evidence) {
-    bundle.add(std::string(kEvidenceItem), encode_evidence_item(record));
+    add(kEvidenceItem, encode_evidence_item(record));
     (void)id;
   }
   for (const auto& [id, record] : objects) {
-    bundle.add(std::string(kConnectivityItem), encode_connectivity_item(record));
+    add(kConnectivityItem, encode_connectivity_item(record));
     (void)id;
   }
   for (const auto& [id, reservation] : reservations) {
     detail::TextWriter writer;
     detail::encode_reservation(writer, reservation);
-    bundle.add(std::string(kReservationItem), writer.take());
+    add(kReservationItem, writer.take());
     (void)id;
   }
   for (const auto& [id, grant] : grants) {
     detail::TextWriter writer;
     detail::encode_grant(writer, grant);
-    bundle.add(std::string(kGrantItem), writer.take());
+    add(kGrantItem, writer.take());
     (void)id;
   }
-  for (const auto& [id, attempt] : attempts) {
-    bundle.add(std::string(kAttemptItem), encode_attempt_item(attempt));
-    (void)id;
+  // In the order of their arrival, which is the order they are forgotten in.
+  for (const AttemptId id : attempt_order) {
+    add(kAttemptItem, encode_attempt_item(attempts.at(id)));
   }
   for (const FenceRecord& fence : fences) {
-    bundle.add(std::string(kFenceItem), encode_fence_item(fence));
+    add(kFenceItem, encode_fence_item(fence));
   }
-  const std::string payload = bundle.encode(RecordKind::Checkpoint);
-  const Status written = store.rewrite(RecordKind::Checkpoint, payload);
-  if (!written.ok()) {
-    persistence_failed = true;
-    persistence_failure_detail = written.message;
-    return written;
-  }
-  return Status{};
+  finish_record();
+  return store.rewrite(records);
 }
 
 Status OpticalFabric::Impl::apply_decoded(const detail::DecodedCommit& decoded) {
@@ -591,6 +580,9 @@ const detail::AttemptRecord* OpticalFabric::Impl::find_attempt_locked(AttemptId 
 }
 
 void OpticalFabric::Impl::record_attempt_locked(const detail::AttemptRecord& record) {
+  if (closed || attempts.find(record.attempt) != attempts.end()) {
+    return;
+  }
   detail::CommitBundle bundle;
   bundle.add(std::string(kAttemptItem), encode_attempt_item(record));
   const Status status = commit(bundle, RecordKind::AttemptRecorded);
@@ -670,16 +662,14 @@ Result<Tick> OpticalFabric::advance_tick(std::uint64_t delta) {
   if (delta == 0) {
     return Result<Tick>::success(impl_->tick);
   }
-  impl_->tick = impl_->tick.advanced_by(delta);
-  impl_->generation = impl_->generation.next();
+  detail::RuntimeState advanced =
+      impl_->runtime_state(impl_->generation.next(), impl_->topology_generation);
+  advanced.tick = impl_->tick.advanced_by(delta);
+  if (advanced.tick < impl_->tick) {
+    return Result<Tick>::failure(ErrorCode::InvalidArgument, "the logical clock cannot pass its end");
+  }
   detail::CommitBundle bundle;
-  detail::TextWriter writer;
-  detail::encode_runtime(writer, detail::RuntimeState{impl_->epoch, impl_->tick, impl_->generation,
-                                                      impl_->topology_generation,
-                                                      impl_->incarnation.boot_sequence,
-                                                      impl_->incarnation.instance,
-                                                      impl_->incarnation.host_label});
-  bundle.add("runtime", writer.take());
+  bundle.add(std::string(kRuntimeItem), encode_runtime_item(advanced));
   const Status status = impl_->commit(bundle, RecordKind::RuntimeState);
   if (!status.ok()) {
     return Result<Tick>::failure(status.code, status.message);
@@ -730,7 +720,8 @@ namespace {
 RegistrationResult OpticalFabric::Impl::register_resource_locked(detail::ResourceState state,
                                                                 std::size_t existing_of_kind,
                                                                 std::size_t kind_limit,
-                                                                ResourceRef owner) {
+                                                                ResourceRef owner,
+                                                                ResourceRef second_owner) {
   RegistrationResult result;
   const auto found = resources.find(state.resource);
   if (found != resources.end()) {
@@ -770,23 +761,23 @@ RegistrationResult OpticalFabric::Impl::register_resource_locked(detail::Resourc
   bundle.add(std::string(kResourceItem), resource_writer.take());
   // The containing resource's member list is part of the same commit, so a torn
   // write can never leave a registered member out of its owner.
-  const auto owner_state = resources.find(owner);
-  if (!owner.is_nil() && owner_state != resources.end() &&
-      std::find(owner_state->second.related.begin(), owner_state->second.related.end(), state.resource) ==
-          owner_state->second.related.end()) {
+  // Every owner learns of the resource in the same commit.
+  for (const ResourceRef linked : {owner, second_owner}) {
+    const auto owner_state = resources.find(linked);
+    if (linked.is_nil() || owner_state == resources.end() ||
+        std::find(owner_state->second.related.begin(), owner_state->second.related.end(),
+                  state.resource) != owner_state->second.related.end()) {
+      continue;
+    }
     detail::ResourceState updated = owner_state->second;
     updated.related.push_back(state.resource);
-    // Membership is structural metadata, not a definition change: bumping the
-    // owner generation here would stale every path that traverses it.
-    detail::TextWriter owner_writer;
-    detail::encode_resource(owner_writer, updated);
-    bundle.add(std::string(kResourceItem), owner_writer.take());
+    bundle.add(std::string(kResourceItem), encode_resource_item(updated));
   }
   bundle.add(std::string(kRuntimeItem), encode_runtime_item(runtime));
   const Status status = commit(bundle, RecordKind::TopologyRegistered);
   if (!status.ok()) {
     result.outcome = TopologyOutcome::Refused;
-    result.refusal = Refusal::of(RefusalCode::PersistenceFailure, status.message);
+    result.refusal = Refusal::of(refusal_for_commit(status), status.message);
     return result;
   }
   result.outcome = TopologyOutcome::Registered;
@@ -928,13 +919,9 @@ RegistrationResult OpticalFabric::register_span(const SpanRegistration& registra
                                        std::to_string(registration.declared_length_metres)));
   // A span is listed as a member of both endpoints; the owner link below makes
   // the second endpoint's list complete in the same commit.
-  RegistrationResult registered = impl_->register_resource_locked(
-      state, impl_->count_of_kind(ResourceKind::Span), impl_->limits.max_spans,
-      as_ref(registration.endpoint_a));
-  if (registered.outcome == TopologyOutcome::Registered) {
-    impl_->link_related_locked(as_ref(registration.endpoint_b), registered.resource);
-  }
-  return registered;
+  return impl_->register_resource_locked(state, impl_->count_of_kind(ResourceKind::Span),
+                                         impl_->limits.max_spans, as_ref(registration.endpoint_a),
+                                         as_ref(registration.endpoint_b));
 }
 
 RegistrationResult OpticalFabric::register_line_system(const LineSystemRegistration& registration) {
@@ -1063,28 +1050,6 @@ RegistrationResult OpticalFabric::register_channel(const ChannelRegistration& re
                                          impl_->limits.max_channels, ResourceRef{});
 }
 
-void OpticalFabric::Impl::link_related_locked(ResourceRef owner, ResourceRef member) {
-  const auto found = resources.find(owner);
-  if (found == resources.end()) {
-    return;
-  }
-  if (std::find(found->second.related.begin(), found->second.related.end(), member) !=
-      found->second.related.end()) {
-    return;
-  }
-  found->second.related.push_back(member);
-  detail::TextWriter writer;
-  detail::encode_resource(writer, found->second);
-  detail::CommitBundle bundle;
-  bundle.add(std::string(kResourceItem), writer.take());
-  const Status status = commit(bundle, RecordKind::TopologyRegistered);
-  (void)status;
-}
-
-// ---------------------------------------------------------------------------
-// Evidence ingestion
-// ---------------------------------------------------------------------------
-
 EvidenceId OpticalFabric::Impl::derive_evidence_id(const EvidenceRecord& record) const {
   std::string canonical;
   canonical.append(record.subject.to_string());
@@ -1109,6 +1074,12 @@ Result<EvidenceId> OpticalFabric::Impl::ingest_evidence_locked(EvidenceRecord re
     return Result<EvidenceId>::failure(ErrorCode::InvalidArgument,
                                        "an observation must name the runtime that produced it");
   }
+  if (record.provenance.source_id.is_nil()) {
+    // Producers without an identity would all count as the same one, and their
+    // disagreement would never show.
+    return Result<EvidenceId>::failure(ErrorCode::InvalidArgument,
+                                       "an observation must carry the identity of its producer");
+  }
   if (record.detail.size() > limits.max_evidence_detail_length) {
     return Result<EvidenceId>::failure(ErrorCode::CapacityExceeded,
                                        "the observation detail exceeds the configured bound");
@@ -1126,7 +1097,10 @@ Result<EvidenceId> OpticalFabric::Impl::ingest_evidence_locked(EvidenceRecord re
 
   const auto existing = evidence.find(record.id);
   if (existing != evidence.end()) {
-    if (existing->second.provenance.content_digest == record.provenance.content_digest) {
+    // The digest is the producer's word. What it stands for is compared as well.
+    if (existing->second.provenance.content_digest == record.provenance.content_digest &&
+        existing->second.state == record.state && existing->second.detail == record.detail &&
+        existing->second.advisory == record.advisory) {
       return Result<EvidenceId>::success(record.id);
     }
     return Result<EvidenceId>::failure(
@@ -1211,14 +1185,16 @@ Result<EvidenceRecord> OpticalFabric::describe_evidence(EvidenceId id) const {
 }
 
 void OpticalFabric::register_evidence_source(std::shared_ptr<IEvidenceSource> source) {
-  std::lock_guard<std::mutex> guard(impl_->mutex);
   if (!source) {
     return;
   }
+  // The producer is caller code, so it is asked before the lock is taken.
   detail::SourceRegistration registration;
   registration.descriptor = source->describe();
   registration.source = std::move(source);
-  if (impl_->sources.size() >= impl_->limits.max_evidence_sources) {
+  std::lock_guard<std::mutex> guard(impl_->mutex);
+  if (impl_->sources.size() >= impl_->limits.max_evidence_sources &&
+      impl_->sources.find(registration.descriptor.id) == impl_->sources.end()) {
     impl_->note_diagnostic(Diagnostic{DiagnosticKind::CapacityPressure, RefusalCode::CapacityExceeded,
                                       ResourceRef{}, ConnectivityId{}, ReservationId{}, GrantId{},
                                       impl_->tick, impl_->epoch, impl_->generation, impl_->generation,

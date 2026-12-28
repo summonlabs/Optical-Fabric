@@ -5,6 +5,12 @@
 #include <string>
 #include <vector>
 
+#if !defined(_WIN32)
+#include <fcntl.h>
+#include <sys/file.h>
+#include <unistd.h>
+#endif
+
 #include "crc_stream.hpp"
 #include "optical_fabric/persistence.hpp"
 #include "optical_fabric/version.hpp"
@@ -35,14 +41,6 @@ constexpr std::size_t kDecodeLimit = 20000;
   return value;
 }
 
-[[nodiscard]] std::uint64_t read_u64(const char* data) {
-  std::uint64_t value = 0;
-  for (int index = 0; index < 8; ++index) {
-    value |= static_cast<std::uint64_t>(static_cast<unsigned char>(data[index])) << (8 * index);
-  }
-  return value;
-}
-
 [[nodiscard]] bool writer_active(const std::filesystem::path& path) {
   std::filesystem::path lock_path = path;
   lock_path += ".lock";
@@ -54,13 +52,19 @@ constexpr std::size_t kDecodeLimit = 20000;
   // On Windows an exclusive open is the test: a live writer holds the lock file
   // with no sharing.
   std::FILE* handle = nullptr;
-  if (::fopen_s(&handle, lock_path.string().c_str(), "rb") != 0 || handle == nullptr) {
+  if (::_wfopen_s(&handle, lock_path.c_str(), L"rb") != 0 || handle == nullptr) {
     return true;
   }
   std::fclose(handle);
   return false;
 #else
-  return false;
+  const int handle = ::open(lock_path.c_str(), O_RDONLY);
+  if (handle < 0) {
+    return false;
+  }
+  const bool held = ::flock(handle, LOCK_SH | LOCK_NB) != 0;
+  ::close(handle);
+  return held;
 #endif
 }
 
@@ -84,22 +88,22 @@ Result<PersistenceInspection> inspect_persistence(const std::filesystem::path& p
     return Result<PersistenceInspection>::failure(ErrorCode::StoreIo, "cannot size the store");
   }
   inspection.file_bytes = static_cast<std::uint64_t>(size);
-  if (size > static_cast<std::uintmax_t>(limits.max_journal_bytes) + (1u << 20)) {
-    return Result<PersistenceInspection>::failure(
-        ErrorCode::CapacityExceeded, "the store is larger than the configured inspection bound");
-  }
   std::ifstream stream(path, std::ios::binary);
   if (!stream) {
     return Result<PersistenceInspection>::failure(ErrorCode::StoreIo, "cannot open the store");
   }
-  std::string bytes(static_cast<std::size_t>(size), '\0');
-  if (size > 0) {
-    stream.read(bytes.data(), static_cast<std::streamsize>(bytes.size()));
-    if (stream.gcount() != static_cast<std::streamsize>(bytes.size())) {
-      return Result<PersistenceInspection>::failure(ErrorCode::StoreIo, "cannot read the store");
-    }
+  // One record at a time: a store is as large as its last checkpoint and the
+  // journal behind it, and neither has to fit into memory for an inspection.
+  const auto read_next = [&stream](std::uint64_t count, std::string& out) {
+    out.assign(static_cast<std::size_t>(count), '\0');
+    stream.read(out.data(), static_cast<std::streamsize>(count));
+    return stream.gcount() == static_cast<std::streamsize>(count);
+  };
+  const std::uint64_t file_bytes = inspection.file_bytes;
+  std::string bytes;
+  if (!read_next(file_bytes < kHeaderBytes ? file_bytes : kHeaderBytes, bytes)) {
+    return Result<PersistenceInspection>::failure(ErrorCode::StoreIo, "cannot read the store");
   }
-
   if (bytes.size() < kHeaderBytes) {
     inspection.detail = "the store header is incomplete";
     inspection.tail_torn = true;
@@ -119,33 +123,39 @@ Result<PersistenceInspection> inspect_persistence(const std::filesystem::path& p
   inspection.header_valid = read_u32(bytes.data() + 12) == crc32c(bytes.data(), 12);
 
   CanonicalHasher hasher;
-  std::size_t offset = kHeaderBytes;
+  std::uint64_t offset = kHeaderBytes;
   bool torn = false;
-  while (offset < bytes.size()) {
-    if (bytes.size() - offset < kRecordHeaderBytes) {
+  std::string header;
+  std::string payload;
+  while (offset < file_bytes) {
+    if (file_bytes - offset < kRecordHeaderBytes) {
       torn = true;
       inspection.detail = "the store ends with an incomplete record header";
       break;
     }
-    const char* header = bytes.data() + offset;
-    if (read_u32(header) != kRecordMagic) {
+    if (!read_next(kRecordHeaderBytes, header)) {
+      return Result<PersistenceInspection>::failure(ErrorCode::StoreIo, "cannot read the store");
+    }
+    if (read_u32(header.data()) != kRecordMagic) {
       torn = true;
       inspection.detail = "a record frame does not begin with the record magic";
       break;
     }
-    const auto kind = static_cast<RecordKind>(read_u16(header + 4));
-    const std::uint32_t length = read_u32(header + 8);
-    const std::uint32_t checksum = read_u32(header + 12);
+    const auto kind = static_cast<RecordKind>(read_u16(header.data() + 4));
+    const std::uint32_t length = read_u32(header.data() + 8);
+    const std::uint32_t checksum = read_u32(header.data() + 12);
     if (length > limits.max_record_payload_bytes) {
       return Result<PersistenceInspection>::failure(
           ErrorCode::StoreCorrupt, "a record declares a payload larger than the configured bound");
     }
-    if (bytes.size() - offset < kRecordHeaderBytes + length) {
+    if (file_bytes - offset < kRecordHeaderBytes + length) {
       torn = true;
       inspection.detail = "the store ends inside a record payload";
       break;
     }
-    const std::string payload = bytes.substr(offset + kRecordHeaderBytes, length);
+    if (!read_next(length, payload)) {
+      return Result<PersistenceInspection>::failure(ErrorCode::StoreIo, "cannot read the store");
+    }
     if (frame_crc(static_cast<std::uint16_t>(kind), length, payload) != checksum) {
       torn = true;
       inspection.detail = "a record does not match its checksum";
@@ -186,8 +196,22 @@ Result<PersistenceInspection> inspect_persistence(const std::filesystem::path& p
     }
     offset += kRecordHeaderBytes + length;
   }
+  if (torn) {
+    // The runtime refuses a store with intact records behind the damage; that
+    // is not a tail it would discard.
+    std::string rest;
+    stream.clear();
+    stream.seekg(static_cast<std::streamoff>(offset));
+    if (!read_next(file_bytes - offset, rest)) {
+      return Result<PersistenceInspection>::failure(ErrorCode::StoreIo, "cannot read the store");
+    }
+    if (detail::contains_record(rest, 1, limits)) {
+      torn = false;
+      inspection.detail += " and valid records follow it";
+    }
+  }
   inspection.valid_bytes = offset;
-  inspection.trailing_bytes = bytes.size() - offset;
+  inspection.trailing_bytes = file_bytes - offset;
   inspection.tail_torn = torn;
   inspection.content_digest = hasher.digest();
   if (!inspection.header_valid) {

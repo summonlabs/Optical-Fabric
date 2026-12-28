@@ -128,7 +128,7 @@ Result<RefusalCode> read_refusal(TextReader& reader, std::string_view key) {
   if (!token.ok()) {
     return Result<RefusalCode>::failure(token.status.code, token.status.message);
   }
-  static constexpr std::array<RefusalCode, 31> codes = {
+  static constexpr std::array<RefusalCode, 32> codes = {
       RefusalCode::None, RefusalCode::InvalidArgument, RefusalCode::UnknownResource,
       RefusalCode::NameInvalid, RefusalCode::IdentityCollision, RefusalCode::UnsupportedCapability,
       RefusalCode::UnsupportedEvidenceKind, RefusalCode::MissingEvidence, RefusalCode::StaleEvidence,
@@ -139,7 +139,7 @@ Result<RefusalCode> read_refusal(TextReader& reader, std::string_view key) {
       RefusalCode::ObjectRetired, RefusalCode::ObjectActive, RefusalCode::ObjectNotActive,
       RefusalCode::NotAuthoritative, RefusalCode::AttemptConflict, RefusalCode::PlannerUnavailable,
       RefusalCode::RouteUnresolved, RefusalCode::CapacityExceeded, RefusalCode::InvariantViolation,
-      RefusalCode::PersistenceFailure};
+      RefusalCode::PersistenceFailure, RefusalCode::BoundaryNotImplemented};
   for (const RefusalCode code : codes) {
     if (to_string(code) == token.value) {
       return Result<RefusalCode>::success(code);
@@ -275,6 +275,10 @@ Result<ResourceState> decode_resource(TextReader& reader) {
   const Result<std::uint64_t> channel_index = reader.require_u64("channel_index");
   if (!channel_index.ok()) {
     return Result<ResourceState>::failure(channel_index.status.code, channel_index.status.message);
+  }
+  if (!fits_u32(channel_index.value)) {
+    return Result<ResourceState>::failure(ErrorCode::InvalidArgument,
+                                          "a persisted channel index is out of range");
   }
   state.channel_index = static_cast<std::uint32_t>(channel_index.value);
   const Result<std::uint64_t> frequency = reader.require_u64("nominal_frequency_ghz");

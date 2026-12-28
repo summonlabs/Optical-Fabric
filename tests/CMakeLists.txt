@@ -38,3 +38,22 @@ if(TARGET of_node AND TARGET of_cli)
     OF_CLI_EXE="$<TARGET_FILE:of_cli>")
   add_test(NAME test_multiprocess COMMAND test_multiprocess)
 endif()
+
+# One program per subject of the contract.
+foreach(subject IN ITEMS evidence authority lifecycle persistence protocol tool)
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/contract/test_contract_${subject}.cpp" AND
+     (TARGET of_node OR NOT subject STREQUAL "tool"))
+    add_executable(test_contract_${subject} contract/test_contract_${subject}.cpp
+      ${OPTICAL_FABRIC_TEST_SUPPORT})
+    target_link_libraries(test_contract_${subject} PRIVATE OpticalFabric)
+    target_include_directories(test_contract_${subject} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    optical_fabric_apply_warnings(test_contract_${subject})
+    add_test(NAME test_contract_${subject} COMMAND test_contract_${subject})
+  endif()
+endforeach()
+if(TARGET test_contract_tool)
+  target_compile_definitions(test_contract_tool PRIVATE
+    OF_NODE_EXE="$<TARGET_FILE:of_node>"
+    OF_CLI_EXE="$<TARGET_FILE:of_cli>")
+  add_dependencies(test_contract_tool of_node of_cli)
+endif()

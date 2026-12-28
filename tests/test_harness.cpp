@@ -61,7 +61,29 @@ Registrar::Registrar(const char* suite, const char* name, std::function<void()> 
   registry().push_back(TestCase{suite, name, std::move(body)});
 }
 
+namespace {
+
+/// The processes a test starts end with the test program, however it ends.
+void bind_children_to_this_process() {
+#if defined(_WIN32)
+  const HANDLE job = ::CreateJobObjectW(nullptr, nullptr);
+  JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+  limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+  ::SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits, sizeof(limits));
+  ::AssignProcessToJobObject(job, ::GetCurrentProcess());
+#endif
+}
+
+}  // namespace
+
+int run_case(const std::string& name) {
+  std::vector<TestCase>& cases = registry();
+  std::erase_if(cases, [&name](const TestCase& test) { return test.name != name; });
+  return cases.empty() ? 2 : run_all({});
+}
+
 int run_all(const std::string& filter) {
+  bind_children_to_this_process();
   std::vector<TestCase>& cases = registry();
   std::stable_sort(cases.begin(), cases.end(), [](const TestCase& lhs, const TestCase& rhs) {
     if (lhs.suite != rhs.suite) {
@@ -395,6 +417,9 @@ ChildProcess::~ChildProcess() {
 }  // namespace of_test
 
 int main(int argc, char** argv) {
+  if (argc > 2 && std::string(argv[1]) == "--case") {
+    return of_test::run_case(argv[2]);
+  }
   std::string filter;
   for (int index = 1; index < argc; ++index) {
     const std::string argument = argv[index];

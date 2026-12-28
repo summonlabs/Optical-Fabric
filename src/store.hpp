@@ -25,6 +25,9 @@ struct StoreRecord {
   std::string payload;
 };
 
+/// True when a complete, checksummed record begins somewhere in these bytes.
+[[nodiscard]] bool contains_record(const std::string& bytes, std::size_t from, const Limits& limits);
+
 class Store {
  public:
   struct Impl;
@@ -48,7 +51,8 @@ class Store {
 
   /// Replaces the store with a single checkpoint record through a temporary
   /// file and an atomic rename, bounding growth.
-  [[nodiscard]] Status rewrite(RecordKind kind, const std::string& payload);
+  /// Replaces the whole store with these records, atomically.
+  [[nodiscard]] Status rewrite(const std::vector<StoreRecord>& records);
 
   [[nodiscard]] Status flush();
 

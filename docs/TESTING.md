@@ -24,6 +24,7 @@ ctest --test-dir build/release --output-on-failure
 | `test_adversarial` | Malformed and out-of-order requests, forged commit digests, attempt reuse, every capacity bound, extreme values rejected before allocation, and degenerate configuration refused at construction. |
 | `test_scale` | Forty lines with full lifecycle, claim counts, invariants, retirement of every path with exact closure, and bounded histories under long churn. |
 | `test_multiprocess` | Real operating-system processes over loopback TCP: kill and restart with fresh-incarnation fencing, a kill at the activation boundary leaving nothing active, two processes refused a shared store, and a recovered path keeping its claims against a conflicting cross-process request. |
+| `test_contract_*` | One program per subject of the contract: evidence, authority, lifecycle, persistence, protocol, and the node as a process of its own. |
 
 Deterministic identity and stable serialization are additionally checked by
 comparing `FabricSnapshot::digest` across independent runs of the same input. That

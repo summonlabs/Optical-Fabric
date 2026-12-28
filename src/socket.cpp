@@ -9,6 +9,7 @@
 #include <ws2tcpip.h>
 #else
 #include <arpa/inet.h>
+#include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <sys/socket.h>
@@ -48,6 +49,21 @@ Status socket_system_init() {
 
 bool socket_valid(SocketHandle socket) noexcept { return socket != kInvalidSocket; }
 
+namespace {
+
+[[nodiscard]] bool is_loopback(const sockaddr* address) noexcept {
+  if (address->sa_family == AF_INET) {
+    const auto* v4 = reinterpret_cast<const sockaddr_in*>(address);
+    return (ntohl(v4->sin_addr.s_addr) >> 24) == 127;
+  }
+  if (address->sa_family == AF_INET6) {
+    return IN6_IS_ADDR_LOOPBACK(&reinterpret_cast<const sockaddr_in6*>(address)->sin6_addr) != 0;
+  }
+  return false;
+}
+
+}  // namespace
+
 Status socket_listen(const std::string& host, std::uint16_t port, SocketHandle& out,
                      std::uint16_t& bound_port) {
   const Status initialised = socket_system_init();
@@ -66,7 +82,12 @@ Status socket_listen(const std::string& host, std::uint16_t port, SocketHandle& 
     return Status::failure(ErrorCode::InvalidArgument, "cannot resolve the bind address");
   }
   SocketHandle listener = kInvalidSocket;
+  bool loopback = false;
   for (addrinfo* candidate = result; candidate != nullptr; candidate = candidate->ai_next) {
+    if (!is_loopback(candidate->ai_addr)) {
+      continue;
+    }
+    loopback = true;
 #if defined(_WIN32)
     const SOCKET handle = ::socket(candidate->ai_family, candidate->ai_socktype, candidate->ai_protocol);
     if (handle == INVALID_SOCKET) {
@@ -93,6 +114,9 @@ Status socket_listen(const std::string& host, std::uint16_t port, SocketHandle& 
 #endif
   }
   ::freeaddrinfo(result);
+  if (!loopback) {
+    return Status::failure(ErrorCode::InvalidArgument, "the control plane binds loopback addresses only");
+  }
   if (listener == kInvalidSocket) {
     return Status::failure(ErrorCode::Internal, "cannot bind the listening socket: " + last_error_text());
   }

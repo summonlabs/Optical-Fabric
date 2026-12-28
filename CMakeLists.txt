@@ -38,6 +38,10 @@ option(OPTICAL_FABRIC_BUILD_SHARED "Build a shared library instead of a static l
 
 if(OPTICAL_FABRIC_BUILD_SHARED)
   set(OPTICAL_FABRIC_LIB_TYPE SHARED)
+  if(WIN32)
+    # Programs find the library only in their own directory.
+    set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}")
+  endif()
 else()
   set(OPTICAL_FABRIC_LIB_TYPE STATIC)
 endif()
@@ -120,12 +124,11 @@ target_include_directories(OpticalFabric
 
 optical_fabric_apply_warnings(OpticalFabric)
 
+find_package(Threads REQUIRED)
+target_link_libraries(OpticalFabric PUBLIC Threads::Threads)
 if(WIN32)
   # ws2_32: loopback control plane. bcrypt: entropy for incarnation identity.
   target_link_libraries(OpticalFabric PRIVATE ws2_32 bcrypt)
-else()
-  find_package(Threads REQUIRED)
-  target_link_libraries(OpticalFabric PUBLIC Threads::Threads)
 endif()
 
 # ---------------------------------------------------------------------------

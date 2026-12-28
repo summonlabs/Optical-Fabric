@@ -96,18 +96,6 @@ void hash_grant_state(CanonicalHasher& hasher, const detail::GrantState& state) 
   hasher.add_field("grant_released", state.view.released ? 1u : 0u);
 }
 
-[[nodiscard]] std::string encode_reservation_canonical(const detail::ReservationState& state) {
-  detail::TextWriter writer;
-  detail::encode_reservation(writer, state);
-  return writer.take();
-}
-
-[[nodiscard]] std::string encode_grant_canonical(const detail::GrantState& state) {
-  detail::TextWriter writer;
-  detail::encode_grant(writer, state);
-  return writer.take();
-}
-
 [[nodiscard]] DiagnosticKind kind_for_evidence(EvidenceState state) noexcept {
   switch (state) {
     case EvidenceState::Known: return DiagnosticKind::MissingEvidence;
@@ -455,7 +443,9 @@ DiagnosticsReport OpticalFabric::diagnose(const DiagnosticQuery& query) const {
         }
       }
     }
-    if (record.has_reservation && is_committed_state(record.state) &&
+    // Activation consumes the reservation, so its lease matters before that.
+    if (record.has_reservation &&
+        (record.state == ConnectivityState::Reserved || record.state == ConnectivityState::Activating) &&
         record.reservation_expiry.value <= impl_->tick.value) {
       Diagnostic diagnostic;
       diagnostic.kind = DiagnosticKind::ReservationExpiry;
@@ -497,7 +487,7 @@ DiagnosticsReport OpticalFabric::diagnose(const DiagnosticQuery& query) const {
     for (std::size_t index = 0; index < entries.size(); ++index) {
       for (std::size_t other = index + 1; other < entries.size(); ++other) {
         const bool conflict = entries[index].exclusive || entries[other].exclusive ||
-                              entries[index].channel == entries[other].channel;
+                              impl_->channels_overlap(entries[index].channel, entries[other].channel);
         if (!conflict) {
           continue;
         }
@@ -634,7 +624,7 @@ InvariantReport OpticalFabric::verify_invariants() const {
     for (std::size_t index = 0; index < entries.size() && compatible; ++index) {
       for (std::size_t other = index + 1; other < entries.size(); ++other) {
         const bool conflict = entries[index].exclusive || entries[other].exclusive ||
-                              entries[index].channel == entries[other].channel;
+                              impl_->channels_overlap(entries[index].channel, entries[other].channel);
         if (conflict) {
           compatible = false;
           incompatible_detail = "resource " + impl_->resource_name(resource) + " is claimed by " +
@@ -781,7 +771,7 @@ InvariantReport OpticalFabric::verify_invariants() const {
 
   // 9. Counters are monotone and bounded.
   bool counters_sane = impl_->generation.value >= impl_->topology_generation.value &&
-                       impl_->generation.value > 0 && impl_->epoch.value >= 0;
+                       impl_->generation.value > 0;
   record("counters_are_consistent", counters_sane,
          "generation=" + impl_->generation.to_string() +
              " topology=" + impl_->topology_generation.to_string());

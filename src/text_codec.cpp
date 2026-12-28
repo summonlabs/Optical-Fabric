@@ -1,6 +1,7 @@
 // Optical Fabric 1.0.0 - Summon Software Labs
 #include "text_codec.hpp"
 
+#include <unordered_set>
 #include <algorithm>
 #include <limits>
 
@@ -129,11 +130,12 @@ bool parse_u64(std::string_view text, std::uint64_t& out) noexcept {
     if (digit < '0' || digit > '9') {
       return false;
     }
-    const std::uint64_t next = value * 10u + static_cast<std::uint64_t>(digit - '0');
-    if (next < value) {
+    const auto units = static_cast<std::uint64_t>(digit - '0');
+    // A product that wrapped can still be larger than its factor.
+    if (value > (std::numeric_limits<std::uint64_t>::max() - units) / 10u) {
       return false;
     }
-    value = next;
+    value = value * 10u + units;
   }
   out = value;
   return true;
@@ -174,6 +176,7 @@ Result<TextReader> TextReader::parse(std::string_view text, const Limits& limits
   TextReader reader;
   std::size_t offset = 0;
   bool first = true;
+  std::unordered_set<std::string> keys;
   while (offset <= text.size()) {
     if (offset == text.size()) {
       break;
@@ -212,11 +215,9 @@ Result<TextReader> TextReader::parse(std::string_view text, const Limits& limits
       return Result<TextReader>::failure(ErrorCode::InvalidArgument,
                                          "text payload contains an invalid escape sequence");
     }
-    for (const auto& field : reader.fields_) {
-      if (field.first == key) {
-        return Result<TextReader>::failure(ErrorCode::InvalidArgument,
-                                           "text payload repeats the key: " + key);
-      }
+    if (!keys.insert(key).second) {
+      return Result<TextReader>::failure(ErrorCode::InvalidArgument,
+                                         "text payload repeats the key: " + key);
     }
     reader.fields_.emplace_back(std::move(key), std::move(value));
   }
@@ -264,20 +265,6 @@ bool TextReader::has(std::string_view key) const {
 std::size_t TextReader::consumed_count() const noexcept {
   return static_cast<std::size_t>(std::count(consumed_.begin(), consumed_.end(), true));
 }
-
-namespace {
-
-[[nodiscard]] const std::pair<std::string, std::string>* lookup(
-    const std::vector<std::pair<std::string, std::string>>& fields, std::string_view key) {
-  for (const auto& field : fields) {
-    if (field.first == key) {
-      return &field;
-    }
-  }
-  return nullptr;
-}
-
-}  // namespace
 
 Result<std::string> TextReader::require_string(std::string_view key) {
   const std::string composed = compose_key(key);

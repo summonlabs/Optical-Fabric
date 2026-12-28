@@ -40,6 +40,9 @@ struct Registrar {
 /// "suite.name". Returns the number of failures. Running zero cases fails.
 int run_all(const std::string& filter);
 
+/// Runs the one case of that name. Returns 2 when there is none.
+int run_case(const std::string& name);
+
 /// Unique-per-process temporary directory under the operating-system temporary
 /// area, using operating-system entropy so concurrent processes never collide.
 class TempDirectory {
@@ -94,7 +97,6 @@ class ChildProcess {
   void close_handles() noexcept;
 
   void* process_ = nullptr;
-  void* thread_ = nullptr;
   void* stdout_read_ = nullptr;
   std::uint32_t process_id_ = 0;
   bool exited_ = false;

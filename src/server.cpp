@@ -2,6 +2,7 @@
 // Control-plane server and request dispatcher.
 #include "optical_fabric/server.hpp"
 
+#include <chrono>
 #include <algorithm>
 #include <array>
 #include <cstdio>
@@ -173,16 +174,25 @@ void add_authority_fields(ProtocolMessage& response, const AuthorityToken& token
   set_u64(response, "incarnation_boot", token.incarnation.boot_sequence);
 }
 
-[[nodiscard]] bool require_kind_field(const ProtocolMessage& message, const char* key, bool fallback) {
+/// A switch is 0 or 1. A word nobody knows must not lower a requirement.
+[[nodiscard]] bool require_kind_field(const ProtocolMessage& message, const char* key, bool fallback,
+                                      bool& ok) {
   const std::string* found = message.find(key);
   if (found == nullptr) {
     return fallback;
   }
-  return *found == "1" || *found == "true";
+  if (*found == "1" || *found == "true") {
+    return true;
+  }
+  if (*found != "0" && *found != "false") {
+    ok = false;
+  }
+  return false;
 }
 
-int serve_connection(OpticalFabric& fabric, detail::SocketHandle socket, const Limits& limits,
-                     const std::atomic<bool>* stopping) {
+/// Returns true when the client asked the node to stop.
+bool serve_connection(OpticalFabric& fabric, detail::SocketHandle socket, const Limits& limits,
+                      const std::atomic<bool>* stopping) {
   FrameCodec codec(limits);
   std::vector<char> buffer(64 * 1024);
   bool finished = false;
@@ -203,24 +213,31 @@ int serve_connection(OpticalFabric& fabric, detail::SocketHandle socket, const L
     for (const Frame& frame : frames) {
       const Result<ProtocolMessage> request = parse_message(frame.payload, limits);
       if (!request.ok()) {
+        // Without a request there is nothing to answer. The caller learns it from
+        // the closed connection instead of waiting for a response.
+        finished = true;
         break;
       }
-      const ProtocolMessage response = dispatch_request(fabric, request.value);
-      const std::string encoded = codec.encode(frame.sequence, response.serialize());
+      std::string payload = dispatch_request(fabric, request.value).serialize();
+      if (payload.size() > limits.max_frame_payload_bytes) {
+        payload = failure_response(request.value, std::string(to_string(ErrorCode::CapacityExceeded)),
+                                   "the response exceeds the configured frame bound")
+                      .serialize();
+      }
+      const std::string encoded = codec.encode(frame.sequence, payload);
       if (!detail::socket_send_all(socket, encoded).ok()) {
         finished = true;
         break;
       }
       if (request.value.operation == "shutdown") {
-        finished = true;
-        break;
+        return true;
       }
     }
     if (stopping != nullptr && stopping->load()) {
       break;
     }
   }
-  return 0;
+  return false;
 }
 
 }  // namespace
@@ -288,13 +305,14 @@ struct FabricNode::Impl {
 };
 
 FabricNode::FabricNode(NodeOptions options)
-    : impl_(std::make_unique<Impl>()), fabric_(std::make_unique<OpticalFabric>(std::move(options.fabric))) {
+    : impl_(std::make_unique<Impl>()), fabric_(std::make_unique<OpticalFabric>(options.fabric)) {
   bind_host_ = options.bind_host.empty() ? std::string("127.0.0.1") : options.bind_host;
   port_ = options.port;
   announce_ = options.announce;
   limits_ = options.limits;
-  store_label_ = options.fabric.store_path.empty() ? std::string("memory-only")
-                                                   : options.fabric.store_path.string();
+  const std::u8string store_path = options.fabric.store_path.u8string();
+  store_label_ = store_path.empty() ? std::string("memory-only")
+                                    : std::string(store_path.begin(), store_path.end());
   impl_->stopping = false;
 }
 
@@ -345,12 +363,25 @@ Status FabricNode::serve() {
   if (!running_.load()) {
     return Status::failure(ErrorCode::Closed, "the node was not started");
   }
+  Status served;
+  int failed_accepts = 0;
   while (!impl_->stopping.load()) {
     detail::SocketHandle client = detail::kInvalidSocket;
     const Status accepted = detail::socket_accept(impl_->listener, client);
     if (!accepted.ok()) {
+      if (impl_->stopping.load()) {
+        break;
+      }
+      // Running out of handles passes when a connection ends. A listener that
+      // never accepts again ends the node, and says so.
+      if (++failed_accepts < 200) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        continue;
+      }
+      served = accepted;
       break;
     }
+    failed_accepts = 0;
     bool accepted_connection = false;
     bool stopping = false;
     {
@@ -376,7 +407,9 @@ Status FabricNode::serve() {
     impl_->reap_finished_workers();
     auto finished = std::make_shared<std::atomic<bool>>(false);
     std::thread worker([this, client, finished]() {
-      serve_connection(*fabric_, client, limits_, &impl_->stopping);
+      if (serve_connection(*fabric_, client, limits_, &impl_->stopping)) {
+        stop();
+      }
       {
         // Delisted before the socket closes, so stop() never shuts down a
         // handle that has been closed or reused.
@@ -391,9 +424,12 @@ Status FabricNode::serve() {
     std::lock_guard<std::mutex> guard(impl_->mutex);
     impl_->workers.push_back(Impl::Worker{std::move(worker), std::move(finished)});
   }
+  // Whatever ended the loop, no connection may keep its thread waiting.
+  impl_->stopping.store(true);
+  impl_->shutdown_all();
   impl_->join_workers();
   running_.store(false);
-  return Status{};
+  return served;
 }
 
 void FabricNode::stop() {
@@ -549,6 +585,7 @@ ProtocolMessage dispatch_request(OpticalFabric& fabric, const ProtocolMessage& r
       ChannelRegistration registration;
       registration.name = request.get("name");
       const std::uint64_t index = parse_u64_field(request, "index", 0, ok);
+      ok = ok && fits_u32(index);
       registration.channel_index = static_cast<std::uint32_t>(index);
       registration.nominal_frequency_ghz = parse_u64_field(request, "frequency", 0, ok);
       registration.band = request.get("band");
@@ -610,7 +647,7 @@ ProtocolMessage dispatch_request(OpticalFabric& fabric, const ProtocolMessage& r
     if (!evidence_state_from_string(state_token, record.state)) {
       ok = false;
     }
-    record.advisory = require_kind_field(request, "advisory", false);
+    record.advisory = require_kind_field(request, "advisory", false, ok);
     record.detail = request.get("detail");
     record.provenance.source_runtime = request.get("runtime");
     record.provenance.source_instance = request.get("instance");
@@ -626,12 +663,11 @@ ProtocolMessage dispatch_request(OpticalFabric& fabric, const ProtocolMessage& r
     record.provenance.source_sequence = sequence;
     record.provenance.observed_tick = fabric.current_tick();
     record.provenance.valid_until_tick = fabric.current_tick().advanced_by(span);
+    // What is claimed, not who claims it: producers that agree have equal digests.
     CanonicalHasher hasher;
-    hasher.add_field("runtime", record.provenance.source_runtime);
     hasher.add_field("subject", record.subject.to_string());
     hasher.add_field("kind", to_string(record.kind));
     hasher.add_field("state", to_string(record.state));
-    hasher.add_field("sequence", record.provenance.source_sequence);
     record.provenance.content_digest = hasher.digest();
     const Result<EvidenceId> ingested = fabric.ingest_evidence(record);
     ProtocolMessage response = base_response(request);
@@ -742,11 +778,11 @@ ProtocolMessage dispatch_request(OpticalFabric& fabric, const ProtocolMessage& r
     if (!direction_from_string(direction, intent.direction)) {
       ok = false;
     }
-    intent.requirements.require_capability_evidence = require_kind_field(request, "require_capability", true);
+    intent.requirements.require_capability_evidence = require_kind_field(request, "require_capability", true, ok);
     intent.requirements.require_operational_evidence =
-        require_kind_field(request, "require_operational", true);
+        require_kind_field(request, "require_operational", true, ok);
     intent.requirements.require_attachment_evidence =
-        require_kind_field(request, "require_attachment", false);
+        require_kind_field(request, "require_attachment", false, ok);
     intent.reservation_ttl_ticks = parse_u64_field(request, "ttl", 64, ok);
     if (!ok) {
       return failure_response(request, "invalid_argument", "the intent fields are malformed");
@@ -911,7 +947,7 @@ ProtocolMessage dispatch_request(OpticalFabric& fabric, const ProtocolMessage& r
       operation.connectivity = require_id<ConnectivityId>(request, "connectivity", ok);
       operation.attempt = require_id<AttemptId>(request, "attempt", ok);
       operation.authority = parse_authority(request, ok);
-      operation.withdraw_on_failure = require_kind_field(request, "withdraw_on_failure", true);
+      operation.withdraw_on_failure = require_kind_field(request, "withdraw_on_failure", true, ok);
       if (!ok) {
         return failure_response(request, "invalid_argument", "the request fields are malformed");
       }
@@ -1035,6 +1071,65 @@ ProtocolMessage dispatch_request(OpticalFabric& fabric, const ProtocolMessage& r
     set_u64(response, "evidence", report.evidence_records);
     set_u64(response, "evidence_stale", report.evidence_stale);
     set_field(response, "balanced", report.balanced ? "1" : "0");
+    return response;
+  }
+  if (request.operation == "topology") {
+    const TopologySnapshot topology = fabric.topology();
+    ProtocolMessage response = base_response(request);
+    set_field(response, "status", "ok");
+    set_u64(response, "topology_generation", topology.topology_generation.value);
+    set_field(response, "digest", topology.digest.to_string());
+    set_u64(response, "resources", topology.resources.size());
+    for (std::size_t index = 0; index < topology.resources.size(); ++index) {
+      const ResourceView& view = topology.resources[index];
+      const std::string prefix = "entry." + std::to_string(index) + ".";
+      set_field(response, prefix + "resource", view.resource.to_string());
+      set_field(response, prefix + "name", view.name);
+      set_u64(response, prefix + "generation", view.generation.value);
+    }
+    return response;
+  }
+  if (request.operation == "claims") {
+    const ClaimReport report = fabric.claims();
+    ProtocolMessage response = base_response(request);
+    set_field(response, "status", "ok");
+    set_field(response, "digest", report.digest.to_string());
+    set_u64(response, "claims", report.claims.size());
+    for (std::size_t index = 0; index < report.claims.size(); ++index) {
+      const ResourceClaim& claim = report.claims[index];
+      const std::string prefix = "entry." + std::to_string(index) + ".";
+      set_field(response, prefix + "resource", claim.resource.to_string());
+      set_field(response, prefix + "connectivity", claim.connectivity.to_string());
+      set_field(response, prefix + "channel", claim.channel.to_string());
+      set_field(response, prefix + "exclusive", claim.exclusive ? "1" : "0");
+    }
+    return response;
+  }
+  if (request.operation == "diagnose") {
+    DiagnosticQuery query;
+    if (request.has("connectivity")) {
+      query.connectivity = require_id<ConnectivityId>(request, "connectivity", ok);
+    }
+    if (request.has("resource")) {
+      query.resource = require_resource(request, "resource", ok);
+    }
+    if (!ok) {
+      return failure_response(request, "invalid_argument", "the diagnostic query is malformed");
+    }
+    const DiagnosticsReport report = fabric.diagnose(query);
+    ProtocolMessage response = base_response(request);
+    set_field(response, "status", "ok");
+    set_u64(response, "available", report.total_available);
+    set_field(response, "truncated", report.truncated ? "1" : "0");
+    set_u64(response, "diagnostics", report.diagnostics.size());
+    for (std::size_t index = 0; index < report.diagnostics.size(); ++index) {
+      const Diagnostic& diagnostic = report.diagnostics[index];
+      const std::string prefix = "entry." + std::to_string(index) + ".";
+      set_field(response, prefix + "kind", std::string(to_string(diagnostic.kind)));
+      set_field(response, prefix + "subject", diagnostic.subject.to_string());
+      set_field(response, prefix + "connectivity", diagnostic.connectivity.to_string());
+      set_field(response, prefix + "detail", diagnostic.detail);
+    }
     return response;
   }
   if (request.operation == "verify_invariants") {

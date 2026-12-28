@@ -103,9 +103,15 @@ Result<PathDescriptor> OpticalFabric::resolve_intent_path(const ConnectivityInte
                                            "the attached planner refused to propose a route: " +
                                                proposal.status.message);
   }
+  // A nil channel asks for the channel the route declares.
+  const ChannelId channel = intent.channel.is_nil() ? proposal.value.channel : intent.channel;
+  if (!proposal.value.channel.is_nil() && !(proposal.value.channel == channel)) {
+    return Result<PathDescriptor>::failure(ErrorCode::InvalidArgument,
+                                           "the proposed route uses a channel that was not requested");
+  }
   std::string route_origin = proposal.value.origin.empty() ? std::string("planner") : proposal.value.origin;
   Result<PathDescriptor> described = impl_->describe_route_locked(proposal.value.resources,
-                                                                  intent.channel, intent.direction,
+                                                                  channel, intent.direction,
                                                                   route_origin);
   if (!described.ok()) {
     return described;
@@ -180,6 +186,20 @@ IntentSubmission OpticalFabric::submit_intent(const ConnectivityIntent& intent) 
       return result;
     }
   }
+  if (!intent.requirements.allow_unsupported_advisory) {
+    for (const EvidenceRequirement& requirement :
+         impl_->requirements_for(path.value, intent.requirements)) {
+      if (requirement.blocking && is_hardware_telemetry_kind(requirement.kind) &&
+          impl_->evaluate_requirement_locked(requirement).state == EvidenceState::Unsupported) {
+        result.outcome = IntentOutcome::Refused;
+        result.refusal = Refusal::of(RefusalCode::UnsupportedEvidenceKind,
+                                     "no producer exists for the required " +
+                                         std::string(to_string(requirement.kind)));
+        return result;
+      }
+    }
+  }
+
   const ConnectivityId id = derive_named_id<ConnectivityId>("connectivity", intent.name);
   const auto named = impl_->objects.find(id);
   if (named != impl_->objects.end()) {
@@ -205,6 +225,10 @@ IntentSubmission OpticalFabric::submit_intent(const ConnectivityIntent& intent) 
   record.path = path.value;
   record.canonical = canonical.value;
   record.requirements = intent.requirements;
+  // A kind that is asked for twice is one requirement.
+  std::vector<EvidenceKind>& kinds = record.requirements.additional_required_kinds;
+  std::sort(kinds.begin(), kinds.end());
+  kinds.erase(std::unique(kinds.begin(), kinds.end()), kinds.end());
   record.created_tick = impl_->tick;
   record.updated_tick = impl_->tick;
   TransitionRecord created;
@@ -225,7 +249,7 @@ IntentSubmission OpticalFabric::submit_intent(const ConnectivityIntent& intent) 
   const Status status = impl_->commit(bundle, RecordKind::ConnectivityTransition);
   if (!status.ok()) {
     result.outcome = IntentOutcome::Refused;
-    result.refusal = Refusal::of(RefusalCode::PersistenceFailure, status.message);
+    result.refusal = Refusal::of(refusal_for_commit(status), status.message);
     return result;
   }
   result.outcome = IntentOutcome::Accepted;
@@ -365,6 +389,11 @@ ValidationResult OpticalFabric::validate(const ValidateRequest& request) {
     return refuse(record.last_refusal == RefusalCode::None ? RefusalCode::ObjectRetired : record.last_refusal,
                   "the connectivity object was refused: " + record.last_refusal_detail);
   }
+  if (record.state == ConnectivityState::Failed || record.state == ConnectivityState::Withdrawing) {
+    return refuse(RefusalCode::IllegalTransition,
+                  "validation applies to a proposal, but the object is " +
+                      std::string(to_string(record.state)));
+  }
   if (record.state != ConnectivityState::Proposed) {
     result.outcome = OutcomeCode::AlreadySatisfied;
     result.state = record.state;
@@ -415,7 +444,7 @@ ValidationResult OpticalFabric::validate(const ValidateRequest& request) {
     bundle.add(std::string(kAttemptItem), encode_attempt_item(attempt));
     const Status status = impl_->commit(bundle, RecordKind::ConnectivityTransition);
     if (!status.ok()) {
-      return refuse(RefusalCode::PersistenceFailure, status.message);
+      return refuse(refusal_for_commit(status), status.message);
     }
     result.outcome = OutcomeCode::Refused;
     result.refusal = Refusal::of(code, detail);
@@ -447,7 +476,7 @@ ValidationResult OpticalFabric::validate(const ValidateRequest& request) {
   bundle.add(std::string(kAttemptItem), encode_attempt_item(attempt));
   const Status status = impl_->commit(bundle, RecordKind::ConnectivityTransition);
   if (!status.ok()) {
-    return refuse(RefusalCode::PersistenceFailure, status.message);
+    return refuse(refusal_for_commit(status), status.message);
   }
   result.outcome = OutcomeCode::Applied;
   result.state = updated.state;
@@ -482,7 +511,8 @@ ReservationResult OpticalFabric::reserve(const ReservationRequest& request) {
   if (impl_->closed) {
     return refuse(RefusalCode::PersistenceFailure, "the runtime is closed");
   }
-  if (request.ttl_ticks == 0 || request.ttl_ticks > impl_->options.max_lease_ticks) {
+  if (request.ttl_ticks == 0 || request.ttl_ticks > impl_->options.max_lease_ticks ||
+      impl_->tick.advanced_by(request.ttl_ticks) < impl_->tick) {
     return refuse(RefusalCode::InvalidArgument, "the requested reservation lifetime is out of range");
   }
   if (const detail::AttemptRecord* prior = impl_->find_attempt_locked(request.attempt)) {
@@ -589,7 +619,7 @@ ReservationResult OpticalFabric::reserve(const ReservationRequest& request) {
   bundle.add(std::string(kAttemptItem), encode_attempt_item(attempt_record));
   const Status status = impl_->commit(bundle, RecordKind::ReservationChanged);
   if (!status.ok()) {
-    return refuse(RefusalCode::PersistenceFailure, status.message);
+    return refuse(refusal_for_commit(status), status.message);
   }
   result.outcome = OutcomeCode::Applied;
   result.reservation = reservation.view;
@@ -621,7 +651,8 @@ ReservationResult OpticalFabric::renew_reservation(const ReservationRenewal& req
   if (impl_->closed) {
     return refuse(RefusalCode::PersistenceFailure, "the runtime is closed");
   }
-  if (request.extend_ticks == 0 || request.extend_ticks > impl_->options.max_lease_ticks) {
+  if (request.extend_ticks == 0 || request.extend_ticks > impl_->options.max_lease_ticks ||
+      impl_->tick.advanced_by(request.extend_ticks) < impl_->tick) {
     return refuse(RefusalCode::InvalidArgument, "the requested extension is out of range");
   }
   const auto found = impl_->reservations.find(request.reservation);
@@ -668,19 +699,13 @@ ReservationResult OpticalFabric::renew_reservation(const ReservationRenewal& req
   detail::ReservationState updated = found->second;
   updated.view.expiry_tick = impl_->tick.advanced_by(request.extend_ticks);
   updated.view.generation = updated.view.generation.next();
-  detail::ConnectivityRecord* object = nullptr;
-  const auto object_found = impl_->objects.find(updated.view.connectivity);
-  if (object_found != impl_->objects.end()) {
-    object = &object_found->second;
-    object->reservation_expiry = updated.view.expiry_tick;
-    object->generation = object->generation.next();
-    object->updated_tick = impl_->tick;
-  }
+  detail::ConnectivityRecord object = reserved_object->second;
+  object.reservation_expiry = updated.view.expiry_tick;
+  object.generation = object.generation.next();
+  object.updated_tick = impl_->tick;
   detail::CommitBundle bundle;
   bundle.add(std::string(kReservationItem), encode_reservation_item(updated));
-  if (object != nullptr) {
-    bundle.add(std::string(kConnectivityItem), encode_connectivity_item(*object));
-  }
+  bundle.add(std::string(kConnectivityItem), encode_connectivity_item(object));
   detail::AttemptRecord attempt_record;
   attempt_record.attempt = request.attempt;
   attempt_record.request_digest = digest;
@@ -694,7 +719,7 @@ ReservationResult OpticalFabric::renew_reservation(const ReservationRenewal& req
   bundle.add(std::string(kAttemptItem), encode_attempt_item(attempt_record));
   const Status status = impl_->commit(bundle, RecordKind::ReservationChanged);
   if (!status.ok()) {
-    return refuse(RefusalCode::PersistenceFailure, status.message);
+    return refuse(refusal_for_commit(status), status.message);
   }
   result.outcome = OutcomeCode::Applied;
   result.reservation = updated.view;
@@ -795,7 +820,7 @@ ReleaseResult OpticalFabric::release_reservation(const ReleaseRequest& request) 
   bundle.add(std::string(kAttemptItem), encode_attempt_item(attempt_record));
   const Status status = impl_->commit(bundle, RecordKind::ReservationChanged);
   if (!status.ok()) {
-    return refuse(RefusalCode::PersistenceFailure, status.message);
+    return refuse(refusal_for_commit(status), status.message);
   }
   result.outcome = OutcomeCode::Applied;
   result.reservation = request.reservation;
@@ -926,7 +951,7 @@ ActivationResult OpticalFabric::begin_activation(const ActivationRequest& reques
   bundle.add(std::string(kAttemptItem), encode_attempt_item(attempt_record));
   const Status status = impl_->commit(bundle, RecordKind::ConnectivityTransition);
   if (!status.ok()) {
-    return refuse(RefusalCode::PersistenceFailure, status.message);
+    return refuse(refusal_for_commit(status), status.message);
   }
   result.outcome = OutcomeCode::Applied;
   result.state = updated.state;
@@ -966,6 +991,13 @@ ActivationResult OpticalFabric::commit_activation(const CommitRequest& request) 
     result.outcome = prior->outcome == OutcomeCode::Refused ? OutcomeCode::Refused
                                                             : OutcomeCode::IdempotentReplay;
     result.refusal = Refusal::of(prior->refusal, prior->summary);
+    const Result<detail::ConnectivityRecord> existing =
+        impl_->copy_object_locked(request.connectivity);
+    if (existing.ok()) {
+      result.state = existing.value.state;
+      result.generation = existing.value.generation;
+      result.activated_tick = existing.value.activated_tick;
+    }
     return result;
   }
   const Result<detail::ConnectivityRecord> found = impl_->copy_object_locked(request.connectivity);
@@ -1047,7 +1079,7 @@ ActivationResult OpticalFabric::commit_activation(const CommitRequest& request) 
   bundle.add(std::string(kAttemptItem), encode_attempt_item(attempt_record));
   const Status status = impl_->commit(bundle, RecordKind::ConnectivityTransition);
   if (!status.ok()) {
-    return refuse(RefusalCode::PersistenceFailure, status.message);
+    return refuse(refusal_for_commit(status), status.message);
   }
   result.outcome = OutcomeCode::Applied;
   result.state = updated.state;
@@ -1176,7 +1208,7 @@ WithdrawalResult OpticalFabric::withdraw(const WithdrawalRequest& request) {
   bundle.add(std::string(kAttemptItem), encode_attempt_item(attempt_record));
   const Status status = impl_->commit(bundle, RecordKind::ConnectivityTransition);
   if (!status.ok()) {
-    return refuse(RefusalCode::PersistenceFailure, status.message);
+    return refuse(refusal_for_commit(status), status.message);
   }
   result.outcome = OutcomeCode::Applied;
   result.state = updated.state;
@@ -1276,7 +1308,7 @@ HealthResult OpticalFabric::apply_health(const HealthReport& report, Connectivit
   bundle.add(std::string(kAttemptItem), encode_attempt_item(attempt_record));
   const Status status = impl_->commit(bundle, RecordKind::ConnectivityTransition);
   if (!status.ok()) {
-    return refuse(RefusalCode::PersistenceFailure, status.message);
+    return refuse(refusal_for_commit(status), status.message);
   }
   result.outcome = OutcomeCode::Applied;
   result.state = updated.state;  result.generation = updated.generation;
@@ -1390,7 +1422,7 @@ RevalidationResult OpticalFabric::revalidate(const RevalidationRequest& request)
     bundle.add(std::string(kAttemptItem), encode_attempt_item(attempt_record));
     const Status status = impl_->commit(bundle, RecordKind::ConnectivityTransition);
     if (!status.ok()) {
-      return refuse(RefusalCode::PersistenceFailure, status.message);
+      return refuse(refusal_for_commit(status), status.message);
     }
     result.outcome = OutcomeCode::Applied;
     result.state = updated.state;
@@ -1418,7 +1450,7 @@ RevalidationResult OpticalFabric::revalidate(const RevalidationRequest& request)
   bundle.add(std::string(kAttemptItem), encode_attempt_item(attempt_record));
   const Status status = impl_->commit(bundle, RecordKind::ConnectivityTransition);
   if (!status.ok()) {
-    return refuse(RefusalCode::PersistenceFailure, status.message);
+    return refuse(refusal_for_commit(status), status.message);
   }
   result.outcome = OutcomeCode::Applied;
   result.state = updated.state;

@@ -1,5 +1,6 @@
 // Optical Fabric 1.0.0 - Summon Software Labs
 // Control-plane node: one runtime, one durable store, one loopback endpoint.
+#include <charconv>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
@@ -53,7 +54,14 @@ int main(int argc, char** argv) {
     if (argument == "--store") {
       options.fabric.store_path = next("--store");
     } else if (argument == "--port") {
-      options.port = static_cast<std::uint16_t>(std::stoi(next("--port")));
+      const std::string text = next("--port");
+      unsigned port = 0;
+      const auto parsed = std::from_chars(text.data(), text.data() + text.size(), port);
+      if (parsed.ec != std::errc{} || parsed.ptr != text.data() + text.size() || port > 65535) {
+        std::fprintf(stderr, "of_node: %s is not a port\n", text.c_str());
+        return 2;
+      }
+      options.port = static_cast<std::uint16_t>(port);
     } else if (argument == "--host") {
       options.bind_host = next("--host");
     } else if (argument == "--label") {

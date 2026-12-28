@@ -163,20 +163,66 @@ RefusalCode OpticalFabric::Impl::require_authority_locked(const AuthorityToken& 
 }
 
 AuthorityScope OpticalFabric::Impl::object_scope_locked(const detail::ConnectivityRecord& record) const {
+  AuthorityScope scope = AuthorityScope::none();
   for (const PathSegment& segment : record.path.segments) {
     const detail::ResourceState* state = find_resource(segment.resource);
-    if (state != nullptr && !state->site.is_nil()) {
-      return AuthorityScope::of_site(state->site);
+    if (state == nullptr || state->site.is_nil()) {
+      continue;
     }
+    if (!scope.is_none() && !(scope.site == state->site)) {
+      // Authority over one site governs nothing at another one.
+      return AuthorityScope::global();
+    }
+    scope = AuthorityScope::of_site(state->site);
   }
-  // No site could be established, so only a global grant may govern it.
-  return AuthorityScope::none();
+  return scope;
 }
+
+namespace {
+
+[[nodiscard]] AuthorityToken token_of(const AuthorityGrantView& grant) {
+  AuthorityToken token;
+  token.grant = grant.id;
+  token.holder = grant.holder;
+  token.epoch = grant.epoch;
+  token.incarnation = grant.incarnation;
+  token.scope = grant.scope;
+  token.generation = grant.generation;
+  return token;
+}
+
+/// Answers an attempt that was recorded before. A late duplicate must not fence
+/// whoever took over in the meantime.
+[[nodiscard]] AuthorityResult answer_recorded(const detail::AttemptRecord& prior,
+                                              const std::string& operation, const Digest128& digest,
+                                              const std::map<GrantId, detail::GrantState>& grants) {
+  AuthorityResult result;
+  const auto granted = grants.find(prior.grant);
+  if (!(prior.request_digest == digest) || prior.operation != operation || granted == grants.end()) {
+    result.refusal = Refusal::of(RefusalCode::AttemptConflict,
+                                 "this attempt identifier was already used for a different request");
+    return result;
+  }
+  result.outcome = OutcomeCode::IdempotentReplay;
+  result.grant = granted->second.view;
+  result.token = token_of(granted->second.view);
+  return result;
+}
+
+}  // namespace
 
 AuthorityResult OpticalFabric::acquire_authority(const AuthorityRequest& request) {
   std::lock_guard<std::mutex> guard(impl_->mutex);
+  return impl_->grant_authority_locked(request, "acquire_authority", digest_authority_request(request),
+                                       FenceReason::SupersededByNewerEpoch);
+}
+
+AuthorityResult OpticalFabric::Impl::grant_authority_locked(const AuthorityRequest& request,
+                                                            const std::string& operation,
+                                                            const Digest128& digest,
+                                                            FenceReason reason) {
   AuthorityResult result;
-  if (impl_->closed) {
+  if (closed) {
     result.refusal = Refusal::of(RefusalCode::PersistenceFailure, "the runtime is closed");
     return result;
   }
@@ -188,17 +234,22 @@ AuthorityResult OpticalFabric::acquire_authority(const AuthorityRequest& request
     result.refusal = Refusal::of(RefusalCode::InvalidArgument, "an authority request needs a scope");
     return result;
   }
-  if (request.lease_ticks == 0 || request.lease_ticks > impl_->options.max_lease_ticks) {
+  if (request.lease_ticks == 0 || request.lease_ticks > options.max_lease_ticks ||
+      tick.advanced_by(request.lease_ticks) < tick) {
     result.refusal = Refusal::of(RefusalCode::InvalidArgument,
                                  "the requested lease is outside the configured bound");
     return result;
   }
-  if (impl_->grants.size() >= impl_->limits.max_authority_grants) {
+  if (const detail::AttemptRecord* prior = find_attempt_locked(request.attempt);
+      prior != nullptr && !request.attempt.is_nil()) {
+    return answer_recorded(*prior, operation, digest, grants);
+  }
+  if (grants.size() >= limits.max_authority_grants) {
     result.refusal = Refusal::of(RefusalCode::CapacityExceeded,
                                  "the configured authority grant capacity is exhausted");
     return result;
   }
-  const Epoch next_epoch = impl_->epoch.next();
+  const Epoch next_epoch = epoch.next();
   if (next_epoch.is_nil()) {
     result.refusal = Refusal::of(RefusalCode::CapacityExceeded, "the epoch counter is exhausted");
     return result;
@@ -209,15 +260,15 @@ AuthorityResult OpticalFabric::acquire_authority(const AuthorityRequest& request
   grant.view.holder = request.holder;
   grant.view.scope = request.scope;
   grant.view.epoch = next_epoch;
-  grant.view.incarnation = impl_->incarnation;
-  grant.view.granted_tick = impl_->tick;
-  grant.view.expiry_tick = impl_->tick.advanced_by(request.lease_ticks);
+  grant.view.incarnation = incarnation;
+  grant.view.granted_tick = tick;
+  grant.view.expiry_tick = tick.advanced_by(request.lease_ticks);
   grant.view.generation = Generation{1};
 
   detail::CommitBundle bundle;
-  std::vector<FenceRecord> fences;
-  for (auto& [existing_id, existing] : impl_->grants) {
+  for (const auto& [existing_id, held] : grants) {
     (void)existing_id;
+    detail::GrantState existing = held;
     if (existing.view.fenced || existing.view.released) {
       continue;
     }
@@ -230,10 +281,10 @@ AuthorityResult OpticalFabric::acquire_authority(const AuthorityRequest& request
     record.fenced_epoch = existing.view.epoch;
     record.fencing_epoch = next_epoch;
     record.fenced_boot_sequence = existing.view.incarnation.boot_sequence;
-    record.fencing_boot_sequence = impl_->incarnation.boot_sequence;
+    record.fencing_boot_sequence = incarnation.boot_sequence;
     record.scope = existing.view.scope;
-    record.reason = FenceReason::SupersededByNewerEpoch;
-    record.fenced_tick = impl_->tick;
+    record.reason = reason;
+    record.fenced_tick = tick;
     record.detail = request.reason.empty() ? std::string("superseded by a newer authority grant")
                                            : request.reason;
     existing.view.fenced = true;
@@ -242,41 +293,34 @@ AuthorityResult OpticalFabric::acquire_authority(const AuthorityRequest& request
     existing.fence = record;
     bundle.add(std::string(kGrantItem), encode_grant_item(existing));
     bundle.add(std::string(kFenceItem), encode_fence_item(record));
-    fences.push_back(record);
   }
   bundle.add(std::string(kGrantItem), encode_grant_item(grant));
-  detail::RuntimeState runtime = detail::RuntimeState{next_epoch, impl_->tick, impl_->generation.next(),
-                                                      impl_->topology_generation,
-                                                      impl_->incarnation.boot_sequence,
-                                                      impl_->incarnation.instance,
-                                                      impl_->incarnation.host_label};
+  detail::RuntimeState runtime = detail::RuntimeState{next_epoch, tick, generation.next(),
+                                                      topology_generation,
+                                                      incarnation.boot_sequence,
+                                                      incarnation.instance,
+                                                      incarnation.host_label};
   bundle.add(std::string(kRuntimeItem), encode_runtime_item(runtime));
 
   detail::AttemptRecord attempt;
   attempt.attempt = request.attempt;
-  attempt.request_digest = digest_authority_request(request);
-  attempt.operation = "acquire_authority";
+  attempt.request_digest = digest;
+  attempt.operation = operation;
   attempt.outcome = OutcomeCode::Applied;
   attempt.grant = id;
-  attempt.tick = impl_->tick;
+  attempt.tick = tick;
   attempt.generation = runtime.generation;
   attempt.summary = "authority granted";
   bundle.add(std::string(kAttemptItem), encode_attempt_item(attempt));
 
-  const Status status = impl_->commit(bundle, RecordKind::AuthorityGranted);
+  const Status status = commit(bundle, RecordKind::AuthorityGranted);
   if (!status.ok()) {
-    result.refusal = Refusal::of(RefusalCode::PersistenceFailure, status.message);
+    result.refusal = Refusal::of(refusal_for_commit(status), status.message);
     return result;
   }
   result.outcome = OutcomeCode::Applied;
   result.grant = grant.view;
-  result.token.grant = id;
-  result.token.holder = request.holder;
-  result.token.epoch = next_epoch;
-  result.token.incarnation = impl_->incarnation;
-  result.token.scope = request.scope;
-  result.token.generation = grant.view.generation;
-  (void)fences;
+  result.token = token_of(grant.view);
   return result;
 }
 
@@ -287,10 +331,15 @@ AuthorityResult OpticalFabric::renew_authority(const AuthorityRequest& request) 
     result.refusal = Refusal::of(RefusalCode::PersistenceFailure, "the runtime is closed");
     return result;
   }
-  if (request.lease_ticks == 0 || request.lease_ticks > impl_->options.max_lease_ticks) {
+  if (request.lease_ticks == 0 || request.lease_ticks > impl_->options.max_lease_ticks ||
+      impl_->tick.advanced_by(request.lease_ticks) < impl_->tick) {
     result.refusal = Refusal::of(RefusalCode::InvalidArgument,
                                  "the requested lease is outside the configured bound");
     return result;
+  }
+  if (const detail::AttemptRecord* prior = impl_->find_attempt_locked(request.attempt);
+      prior != nullptr && !request.attempt.is_nil()) {
+    return answer_recorded(*prior, "renew_authority", digest_authority_request(request), impl_->grants);
   }
   GrantId target{};
   for (const auto& [id, grant] : impl_->grants) {
@@ -305,6 +354,9 @@ AuthorityResult OpticalFabric::renew_authority(const AuthorityRequest& request) 
     }
     if (grant.view.incarnation.boot_sequence != impl_->incarnation.boot_sequence) {
       continue;
+    }
+    if (impl_->tick.value >= grant.view.expiry_tick.value) {
+      continue;  // a lease that ran out is acquired again, under a new epoch
     }
     target = id;
     break;
@@ -331,7 +383,7 @@ AuthorityResult OpticalFabric::renew_authority(const AuthorityRequest& request) 
   bundle.add(std::string(kAttemptItem), encode_attempt_item(attempt));
   const Status status = impl_->commit(bundle, RecordKind::AuthorityGranted);
   if (!status.ok()) {
-    result.refusal = Refusal::of(RefusalCode::PersistenceFailure, status.message);
+    result.refusal = Refusal::of(refusal_for_commit(status), status.message);
     return result;
   }
   const detail::GrantState& stored = impl_->grants[target];
@@ -354,7 +406,9 @@ FenceResult OpticalFabric::fence(const FenceRequest& request) {
   acquisition.scope = request.scope;
   acquisition.lease_ticks = request.lease_ticks;
   acquisition.reason = request.detail;
-  const AuthorityResult granted = acquire_authority(acquisition);
+  std::lock_guard<std::mutex> guard(impl_->mutex);
+  const AuthorityResult granted = impl_->grant_authority_locked(
+      acquisition, "fence", digest_fence_request(request), request.reason);
   FenceResult result;
   result.outcome = granted.outcome;
   result.refusal = granted.refusal;
@@ -362,7 +416,7 @@ FenceResult OpticalFabric::fence(const FenceRequest& request) {
   if (granted.outcome == OutcomeCode::Refused) {
     return result;
   }
-  std::lock_guard<std::mutex> guard(impl_->mutex);
+
   // Report the most recent grant that this acquisition fenced.
   const FenceRecord* latest = nullptr;
   for (const auto& [id, grant] : impl_->grants) {
@@ -378,7 +432,6 @@ FenceResult OpticalFabric::fence(const FenceRequest& request) {
   }
   if (latest != nullptr) {
     result.fenced = *latest;
-    result.fenced.reason = request.reason;
     result.fenced_anything = true;
   }
   return result;

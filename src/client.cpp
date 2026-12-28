@@ -1,6 +1,7 @@
 // Optical Fabric 1.0.0 - Summon Software Labs
 #include "optical_fabric/client.hpp"
 
+#include <iterator>
 #include <cstdio>
 #include <utility>
 #include <vector>
@@ -38,7 +39,7 @@ FabricClient::FabricClient(ClientOptions options)
 FabricClient::~FabricClient() { disconnect(); }
 
 Status FabricClient::connect() {
-  if (detail::socket_valid(socket_)) {
+  if (connected()) {
     return Status{};
   }
   detail::SocketHandle socket = detail::kInvalidSocket;
@@ -47,6 +48,9 @@ Status FabricClient::connect() {
     return status;
   }
   socket_ = static_cast<std::intptr_t>(socket);
+  // Whatever the last connection left half read belongs to that connection.
+  codec_ = FrameCodec(options_.limits);
+  arrived_.clear();
   return Status{};
 }
 
@@ -69,31 +73,35 @@ Status FabricClient::send(const ProtocolMessage& request) {
   }
   const std::string payload = request.serialize();
   const std::string frame = codec_.encode(next_sequence_++, payload);
-  return detail::socket_send_all(static_cast<detail::SocketHandle>(socket_), frame);
+  const Status sent = detail::socket_send_all(static_cast<detail::SocketHandle>(socket_), frame);
+  if (!sent.ok()) {
+    disconnect();
+  }
+  return sent;
 }
 
 Result<ProtocolMessage> FabricClient::receive() {
   std::vector<char> buffer(64 * 1024);
-  while (true) {
+  while (arrived_.empty()) {
     std::size_t received = 0;
     const Status status = detail::socket_receive(static_cast<detail::SocketHandle>(socket_), buffer.data(),
                                                  buffer.size(), received);
-    if (!status.ok()) {
-      return Result<ProtocolMessage>::failure(ErrorCode::Closed, "the control connection was closed");
-    }
-    if (received == 0) {
+    if (!status.ok() || received == 0) {
+      disconnect();
       return Result<ProtocolMessage>::failure(ErrorCode::Closed, "the control connection was closed");
     }
     std::vector<Frame> frames;
     const Status fed = codec_.feed(buffer.data(), received, frames);
-    if (!fed.ok()) {
+    arrived_.insert(arrived_.end(), std::make_move_iterator(frames.begin()),
+                    std::make_move_iterator(frames.end()));
+    if (!fed.ok() && arrived_.empty()) {
+      disconnect();
       return Result<ProtocolMessage>::failure(fed.code, fed.message);
     }
-    if (frames.empty()) {
-      continue;
-    }
-    return parse_message(frames.front().payload, options_.limits);
   }
+  const Frame frame = std::move(arrived_.front());
+  arrived_.pop_front();
+  return parse_message(frame.payload, options_.limits);
 }
 
 Result<ProtocolMessage> FabricClient::call(const ProtocolMessage& request) {

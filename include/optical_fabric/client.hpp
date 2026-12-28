@@ -2,6 +2,7 @@
 // Control-plane client over real loopback TCP.
 #pragma once
 
+#include <deque>
 #include <cstdint>
 #include <string>
 
@@ -46,6 +47,8 @@ class FabricClient {
   ClientOptions options_;
   std::intptr_t socket_ = kInvalidSocket;
   FrameCodec codec_;
+  /// Complete frames that arrived together with an earlier one.
+  std::deque<Frame> arrived_;
   std::uint64_t next_sequence_ = 1;
   std::string request_prefix_;
   std::uint64_t request_counter_ = 0;
